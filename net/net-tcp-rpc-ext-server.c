@@ -783,16 +783,30 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
   pos += session_id_length;
   CHECK_LENGTH(2);
   int cipher_suites_length = read_length (request, &pos);
-  CHECK_LENGTH(cipher_suites_length + 4);
-  pos += cipher_suites_length + 4;
-  while (1) {
-    CHECK_LENGTH(4);
+  CHECK_LENGTH(cipher_suites_length);
+  pos += cipher_suites_length;
+
+  // 跳过 compression methods (1字节长度 + N字节数据)
+  CHECK_LENGTH(1);
+  int compression_methods_length = request[pos++];
+  CHECK_LENGTH(compression_methods_length);
+  pos += compression_methods_length;
+
+  // 读取 extensions total length
+  CHECK_LENGTH(2);
+  int extensions_length = read_length (request, &pos);
+  CHECK_LENGTH(extensions_length);
+
+  int extensions_end = pos + extensions_length;
+
+  // 循环查找 SNI 扩展 (extension_id == 0)
+  while (pos + 4 <= extensions_end) {
     int extension_id = read_length (request, &pos);
     int extension_length = read_length (request, &pos);
     CHECK_LENGTH(extension_length);
 
     if (extension_id == 0) {
-      // found SNI
+      // 找到 SNI 扩展
       CHECK_LENGTH(5);
       int inner_length = read_length (request, &pos);
       if (inner_length != extension_length - 2) {
@@ -813,13 +827,16 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
       }
       const struct domain_info *info = get_domain_info ((const char *)(request + pos), domain_length);
       if (info == NULL) {
-        vkprintf (1, "Receive request for unknown domain %.*s\n", domain_length, request + pos);
+        vkprintf (1, "收到未知域名的请求: %.*s\n", domain_length, request + pos);
       }
       return info;
     }
 
     pos += extension_length;
   }
+
+  // 未找到 SNI 扩展
+  return NULL;
 #undef CHECK_LENGTH
 }
 
