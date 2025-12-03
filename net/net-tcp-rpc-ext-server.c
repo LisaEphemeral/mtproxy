@@ -388,6 +388,29 @@ static unsigned char *create_request (const char *domain) {
   return result;
 }
 
+// 调试辅助函数：打印十六进制数据
+static void dump_hex (const char *prefix, const unsigned char *data, int len, int max_len) {
+  if (len > max_len) {
+    len = max_len;
+  }
+  char buf[1024];
+  int pos = 0;
+  int i;
+  for (i = 0; i < len && pos < sizeof(buf) - 4; i++) {
+    if (i > 0 && i % 16 == 0) {
+      buf[pos++] = '\n';
+      buf[pos++] = ' ';
+      buf[pos++] = ' ';
+    }
+    pos += snprintf (buf + pos, sizeof(buf) - pos, "%02x ", data[i]);
+  }
+  if (len < max_len) {
+    pos += snprintf (buf + pos, sizeof(buf) - pos, "... (total: %d bytes)", max_len);
+  }
+  buf[pos] = '\0';
+  vkprintf (1, "%s:\n  %s\n", prefix, buf);
+}
+
 static int read_length (const unsigned char *response, int *pos) {
   *pos += 2;
   return response[*pos - 2] * 256 + response[*pos - 1];
@@ -1125,8 +1148,13 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
 
         // 支持新版客户端的动态长度 ClientHello (513-2048 字节)
         // 新版客户端（2025-11-03 后）包含 ML-KEM 量子安全参数，长度约 1900+ 字节
+        vkprintf (1, "========== 收到 ClientHello 请求 ==========\n");
+        vkprintf (1, "来源: %s:%d\n", show_remote_ip (C), c->remote_port);
+        vkprintf (1, "TLS 包头: %02x %02x %02x %02x %02x (min_len=%d, actual_len=%d)\n",
+                  header[0], header[1], header[2], header[3], header[4], min_len, len);
+
         if (len < TLS_REQUEST_LENGTH_MIN || len > TLS_REQUEST_LENGTH_MAX) {
-          vkprintf (1, "ClientHello length %d out of range [%d, %d], proxying to upstream\n",
+          vkprintf (1, "❌ ClientHello 长度 %d 超出范围 [%d, %d]，转发到上游\n",
                     len, TLS_REQUEST_LENGTH_MIN, TLS_REQUEST_LENGTH_MAX);
           RETURN_TLS_ERROR(default_domain_info);
         }
@@ -1135,77 +1163,130 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
         unsigned char client_hello[read_len + 1]; // VLA
         assert (rwm_fetch_lookup (&c->in, client_hello, read_len) == read_len);
 
+        // 打印 ClientHello 前 128 字节（包含关键信息）
+        dump_hex ("ClientHello 前 128 字节", client_hello, 128, len);
+
         const struct domain_info *info = get_sni_domain_info (client_hello, read_len);
         if (info == NULL) {
+          vkprintf (1, "❌ 无法解析 SNI 域名，转发到上游\n");
+          dump_hex ("无法解析的 ClientHello 数据", client_hello, 256, len);
           RETURN_TLS_ERROR(default_domain_info);
         }
 
-        vkprintf (1, "TLS type with domain %s from %s:%d (ClientHello: %d bytes)\n",
-                  info->domain, show_remote_ip (C), c->remote_port, len);
+        vkprintf (1, "✓ 检测到 TLS 域名: %s (ClientHello: %d 字节)\n",
+                  info->domain, len);
 
         if (c->our_port == 80) {
-          vkprintf (1, "Receive TLS request on port %d, proxying to %s\n", c->our_port, info->domain);
+          vkprintf (1, "❌ 端口 80 不支持 FakeTLS，转发到 %s\n", info->domain);
           RETURN_TLS_ERROR(info);
         }
 
         if (len > min_len) {
-          vkprintf (1, "Too much data in ClientHello, receive %d instead of %d\n", len, min_len);
+          vkprintf (1, "❌ ClientHello 数据超长: 收到 %d 字节，期望 %d 字节\n", len, min_len);
           RETURN_TLS_ERROR(info);
         }
-        // 移除 "len != read_len" 的严格检查，允许动态长度 ClientHello
-        // 旧版本：if (len != read_len) { ... RETURN_TLS_ERROR(info); }
 
+        // 提取 client_random（32 字节，位于 offset 11）
         unsigned char client_random[32];
         memcpy (client_random, client_hello + 11, 32);
+        dump_hex ("Client Random (原始)", client_random, 32, 32);
+
+        // 清零 ClientHello 中的 random 字段以便计算 HMAC
         memset (client_hello + 11, '\0', 32);
 
+        // 检查重放攻击
         if (have_client_random (client_random)) {
-          vkprintf (1, "Receive again request with the same client random\n");
+          vkprintf (1, "❌ 检测到重放攻击：相同的 client random\n");
+          dump_hex ("重复的 Client Random", client_random, 32, 32);
           RETURN_TLS_ERROR(info);
         }
         add_client_random (client_random);
         delete_old_client_randoms();
 
+        // HMAC 验证：尝试所有配置的 secret
+        vkprintf (1, "开始 HMAC 验证（共 %d 个 secret）...\n", ext_secret_cnt);
         unsigned char expected_random[32];
         int secret_id;
         for (secret_id = 0; secret_id < ext_secret_cnt; secret_id++) {
           sha256_hmac (ext_secret[secret_id], 16, client_hello, len, expected_random);
+          vkprintf (1, "  尝试 secret #%d...\n", secret_id);
+          dump_hex ("    期望的 Random (前28字节)", expected_random, 28, 28);
+          dump_hex ("    实际的 Random (前28字节)", client_random, 28, 28);
+
           if (memcmp (expected_random, client_random, 28) == 0) {
+            vkprintf (1, "  ✓ HMAC 验证成功 (secret #%d)\n", secret_id);
             break;
+          } else {
+            vkprintf (1, "  ✗ HMAC 不匹配\n");
           }
         }
+
         if (secret_id == ext_secret_cnt) {
-          vkprintf (1, "Receive request with unmatched client random\n");
-          RETURN_TLS_ERROR(info);
-        }
-        int timestamp = *(int *)(expected_random + 28) ^ *(int *)(client_random + 28);
-        if (!is_allowed_timestamp (timestamp)) {
+          vkprintf (1, "❌ 所有 secret 的 HMAC 验证均失败\n");
+          vkprintf (1, "可能原因：\n");
+          vkprintf (1, "  1. Secret 配置错误\n");
+          vkprintf (1, "  2. ClientHello 长度不匹配（期望: ?, 实际: %d）\n", len);
+          vkprintf (1, "  3. ClientHello 格式与服务端不兼容\n");
+          dump_hex ("完整 ClientHello 数据", client_hello, 512, len);
           RETURN_TLS_ERROR(info);
         }
 
-        int pos = 76;
-        int cipher_suites_length = read_length (client_hello, &pos);
-        if (pos + cipher_suites_length > read_len) {
-          vkprintf (1, "Too long cipher suites list of length %d\n", cipher_suites_length);
+        // 验证时间戳
+        int timestamp = *(int *)(expected_random + 28) ^ *(int *)(client_random + 28);
+        vkprintf (1, "时间戳验证: timestamp=%d, now=%d, diff=%d 秒\n",
+                  timestamp, now, timestamp - now);
+
+        if (!is_allowed_timestamp (timestamp)) {
+          vkprintf (1, "❌ 时间戳验证失败：时间偏差过大\n");
           RETURN_TLS_ERROR(info);
         }
+        vkprintf (1, "✓ 时间戳验证通过\n");
+
+        // 解析 cipher suites
+        int pos = 76;
+        int cipher_suites_length = read_length (client_hello, &pos);
+        vkprintf (1, "Cipher Suites: 长度=%d, 起始位置=%d\n", cipher_suites_length, pos);
+
+        if (pos + cipher_suites_length > read_len) {
+          vkprintf (1, "❌ Cipher suites 列表过长: %d 字节\n", cipher_suites_length);
+          RETURN_TLS_ERROR(info);
+        }
+
+        // 跳过 GREASE 值
+        int grease_count = 0;
         while (cipher_suites_length >= 2 && (client_hello[pos] & 0x0F) == 0x0A && (client_hello[pos + 1] & 0x0F) == 0x0A) {
-          // skip grease
+          vkprintf (1, "  跳过 GREASE: %02x%02x\n", client_hello[pos], client_hello[pos + 1]);
+          grease_count++;
           cipher_suites_length -= 2;
           pos += 2;
         }
+        if (grease_count > 0) {
+          vkprintf (1, "  共跳过 %d 个 GREASE 值\n", grease_count);
+        }
+
+        // 查找支持的 cipher suite (TLS 1.3: 0x1301, 0x1302, 0x1303)
         if (cipher_suites_length <= 1 || client_hello[pos] != 0x13 || client_hello[pos + 1] < 0x01 || client_hello[pos + 1] > 0x03) {
-          vkprintf (1, "Can't find supported cipher suite\n");
+          vkprintf (1, "❌ 找不到支持的 cipher suite\n");
+          vkprintf (1, "  当前位置的数据: %02x %02x\n", client_hello[pos], client_hello[pos + 1]);
+          dump_hex ("Cipher suites 区域", client_hello + 76, cipher_suites_length + 20, cipher_suites_length + 20);
           RETURN_TLS_ERROR(info);
         }
         unsigned char cipher_suite_id = client_hello[pos + 1];
+        vkprintf (1, "✓ 找到支持的 cipher suite: 0x13%02x\n", cipher_suite_id);
+
+        vkprintf (1, "\n========== 所有验证通过，准备建立 FakeTLS 连接 ==========\n");
 
         assert (rwm_skip_data (&c->in, len) == len);
         c->flags |= C_IS_TLS;
         c->left_tls_packet_length = -1;
 
+        // 生成 ServerHello
         int encrypted_size = get_domain_server_hello_encrypted_size (info);
         int response_size = 127 + 6 + 5 + encrypted_size;
+        vkprintf (1, "生成 ServerHello:\n");
+        vkprintf (1, "  加密数据长度: %d 字节\n", encrypted_size);
+        vkprintf (1, "  响应总长度: %d 字节\n", response_size);
+
         unsigned char *buffer = malloc (32 + response_size);
         assert (buffer != NULL);
         memcpy (buffer, client_random, 32);
@@ -1247,14 +1328,21 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
         assert (pos + encrypted_size == response_size);
         RAND_bytes (response_buffer + pos, encrypted_size);
 
+        // 计算 ServerHello 的 server_random
         unsigned char server_random[32];
         sha256_hmac (ext_secret[secret_id], 16, buffer, 32 + response_size, server_random);
         memcpy (response_buffer + 11, server_random, 32);
+        dump_hex ("Server Random", server_random, 32, 32);
 
+        // 发送 ServerHello
         struct raw_message *m = calloc (sizeof (struct raw_message), 1);
         rwm_create (m, response_buffer, response_size);
         mpq_push_w (c->out_queue, m, 0);
         job_signal (JOB_REF_CREATE_PASS (C), JS_RUN);
+
+        vkprintf (1, "✓ ServerHello 已发送 (%d 字节)\n", response_size);
+        dump_hex ("ServerHello 前 128 字节", response_buffer, 128, response_size);
+        vkprintf (1, "\n========== FakeTLS 握手成功！等待后续数据 ==========\n\n");
 
         free (buffer);
         return 11; // waiting for dummy ChangeCipherSpec and first packet
