@@ -851,7 +851,6 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
       vkprintf (2, "  SNI 列表长度: %d\n", sni_list_length);
 
       CHECK_LENGTH(sni_list_length);
-      int sni_end = pos + sni_list_length;
 
       // 读取第一个 SNI 条目
       CHECK_LENGTH(3);
@@ -871,12 +870,6 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
       }
 
       CHECK_LENGTH(domain_length);
-
-      // 提取域名
-      if (pos + domain_length > request_len) {
-        vkprintf (1, "❌ SNI 域名数据超出范围\n");
-        return NULL;
-      }
 
       // 检查域名中是否包含 null 字符
       int i;
