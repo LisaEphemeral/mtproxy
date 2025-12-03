@@ -821,7 +821,7 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
     int extension_length = read_length (request, &pos);
 
     extension_count++;
-    vkprintf (2, "扩展 #%d: ID=0x%04x, 长度=%d, pos=%d\n",
+    vkprintf (1, "扩展 #%d: ID=0x%04x, 长度=%d, pos=%d\n",
               extension_count, extension_id, extension_length, pos);
 
     // 检查数据长度是否合法
@@ -835,7 +835,7 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
     // 检查是否为 GREASE 扩展（格式：0xXaXa，其中 X 是任意 hex digit）
     // GREASE 值特征：(value & 0x0F0F) == 0x0A0A
     if ((extension_id & 0x0F0F) == 0x0A0A) {
-      vkprintf (2, "  → 跳过 GREASE 扩展: 0x%04x (长度=%d)\n",
+      vkprintf (1, "  → 跳过 GREASE 扩展: 0x%04x (长度=%d)\n",
                 extension_id, extension_length);
       pos += extension_length;
       continue;
@@ -892,7 +892,7 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
     }
 
     // 跳过其他扩展
-    vkprintf (2, "  → 跳过扩展 0x%04x (长度=%d)\n",
+    vkprintf (1, "  → 跳过扩展 0x%04x (长度=%d)\n",
               extension_id, extension_length);
     pos += extension_length;
   }
