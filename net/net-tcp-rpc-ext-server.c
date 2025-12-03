@@ -771,63 +771,99 @@ static int update_domain_info (struct domain_info *info) {
 #undef TLS_REQUEST_LENGTH
 
 static const struct domain_info *get_sni_domain_info (const unsigned char *request, int len) {
+  vkprintf (1, "\n>>> 开始解析 SNI，ClientHello 总长度: %d\n", len);
+  dump_hex ("SNI解析 - 完整ClientHello", request, 256, len);
+
 #define CHECK_LENGTH(length)  \
   if (pos + (length) > len) { \
+    vkprintf (1, "❌ CHECK_LENGTH 失败: pos=%d, 需要长度=%d, 总长度=%d\n", pos, (length), len); \
     return NULL;              \
   }
 
   int pos = 11 + 32;
+  vkprintf (1, "初始 pos: %d (跳过 TLS 头 + random)\n", pos);
   CHECK_LENGTH(1);
   int session_id_length = request[pos++];
+  vkprintf (1, "session_id_length: %d, pos: %d\n", session_id_length, pos);
   CHECK_LENGTH(session_id_length);
   pos += session_id_length;
+  vkprintf (1, "跳过 session_id 后 pos: %d\n", pos);
+
   CHECK_LENGTH(2);
   int cipher_suites_length = read_length (request, &pos);
+  vkprintf (1, "cipher_suites_length: %d, pos: %d\n", cipher_suites_length, pos);
   CHECK_LENGTH(cipher_suites_length);
   pos += cipher_suites_length;
+  vkprintf (1, "跳过 cipher_suites 后 pos: %d\n", pos);
 
   // 跳过 compression methods (1字节长度 + N字节数据)
   CHECK_LENGTH(1);
   int compression_methods_length = request[pos++];
+  vkprintf (1, "compression_methods_length: %d, pos: %d\n", compression_methods_length, pos);
   CHECK_LENGTH(compression_methods_length);
   pos += compression_methods_length;
+  vkprintf (1, "跳过 compression_methods 后 pos: %d\n", pos);
 
   // 读取 extensions total length
   CHECK_LENGTH(2);
   int extensions_length = read_length (request, &pos);
+  vkprintf (1, "extensions_length: %d, pos: %d\n", extensions_length, pos);
   CHECK_LENGTH(extensions_length);
 
   int extensions_end = pos + extensions_length;
+  vkprintf (1, "extensions 区域: pos=%d, end=%d, 共 %d 字节\n", pos, extensions_end, extensions_length);
 
   // 循环查找 SNI 扩展 (extension_id == 0)
+  int extension_count = 0;
   while (pos + 4 <= extensions_end) {
+    extension_count++;
     int extension_id = read_length (request, &pos);
     int extension_length = read_length (request, &pos);
+    vkprintf (1, "扩展 #%d: ID=0x%04x, 长度=%d, pos=%d\n",
+              extension_count, extension_id, extension_length, pos);
     CHECK_LENGTH(extension_length);
 
     if (extension_id == 0) {
+      vkprintf (1, "✓ 找到 SNI 扩展！开始解析...\n");
+
       // 找到 SNI 扩展
       CHECK_LENGTH(5);
       int inner_length = read_length (request, &pos);
+      vkprintf (1, "  inner_length: %d (期望: %d)\n", inner_length, extension_length - 2);
       if (inner_length != extension_length - 2) {
+        vkprintf (1, "❌ SNI inner_length 验证失败\n");
         return NULL;
       }
-      if (request[pos++] != 0) {
+
+      int name_type = request[pos++];
+      vkprintf (1, "  name_type: 0x%02x (期望: 0x00)\n", name_type);
+      if (name_type != 0) {
+        vkprintf (1, "❌ SNI name_type 验证失败\n");
         return NULL;
       }
+
       int domain_length = read_length (request, &pos);
+      vkprintf (1, "  domain_length: %d (期望: %d)\n", domain_length, extension_length - 5);
       if (domain_length != extension_length - 5) {
+        vkprintf (1, "❌ SNI domain_length 验证失败\n");
         return NULL;
       }
+
       int i;
       for (i = 0; i < domain_length; i++) {
         if (request[pos + i] == 0) {
+          vkprintf (1, "❌ SNI 域名包含 null 字符，位置: %d\n", i);
           return NULL;
         }
       }
+
+      vkprintf (1, "  域名: %.*s\n", domain_length, request + pos);
+
       const struct domain_info *info = get_domain_info ((const char *)(request + pos), domain_length);
       if (info == NULL) {
-        vkprintf (1, "收到未知域名的请求: %.*s\n", domain_length, request + pos);
+        vkprintf (1, "❌ 收到未知域名的请求: %.*s\n", domain_length, request + pos);
+      } else {
+        vkprintf (1, "✓ 成功解析 SNI: %s\n", info->domain);
       }
       return info;
     }
@@ -835,7 +871,7 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
     pos += extension_length;
   }
 
-  // 未找到 SNI 扩展
+  vkprintf (1, "❌ 遍历完所有 %d 个扩展，未找到 SNI (extension_id=0)\n", extension_count);
   return NULL;
 #undef CHECK_LENGTH
 }
