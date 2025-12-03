@@ -813,49 +813,72 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
   int extensions_end = pos + extensions_length;
   vkprintf (1, "extensions 区域: pos=%d, end=%d, 共 %d 字节\n", pos, extensions_end, extensions_length);
 
-  // 新版客户端在 extensions 区域开头添加了 GREASE(2) + 0x00 0x00 前缀
-  // 需要跳过这 4 字节才能到达真正的扩展列表
-  CHECK_LENGTH(4);
-  int grease_prefix = read_length (request, &pos);
-  int fixed_zeros = read_length (request, &pos);
-  vkprintf (1, "跳过前缀: GREASE=0x%04x, zeros=0x%04x, pos=%d\n", grease_prefix, fixed_zeros, pos);
-
-  // 循环查找 SNI 扩展 (extension_id == 0)
+  // 循环解析所有扩展，跳过 GREASE 扩展，找到 SNI 扩展
   int extension_count = 0;
   while (pos + 4 <= extensions_end) {
-    extension_count++;
+    CHECK_LENGTH(4);
     int extension_id = read_length (request, &pos);
     int extension_length = read_length (request, &pos);
-    vkprintf (1, "扩展 #%d: ID=0x%04x, 长度=%d, pos=%d\n",
+
+    extension_count++;
+    vkprintf (2, "扩展 #%d: ID=0x%04x, 长度=%d, pos=%d\n",
               extension_count, extension_id, extension_length, pos);
+
+    // 检查数据长度是否合法
+    if (extension_length < 0 || extension_length > 65535) {
+      vkprintf (1, "❌ 扩展数据长度异常：%d\n", extension_length);
+      return NULL;
+    }
+
     CHECK_LENGTH(extension_length);
 
-    if (extension_id == 0) {
+    // 检查是否为 GREASE 扩展（格式：0xXaXa，其中 X 是任意 hex digit）
+    // GREASE 值特征：(value & 0x0F0F) == 0x0A0A
+    if ((extension_id & 0x0F0F) == 0x0A0A) {
+      vkprintf (2, "  → 跳过 GREASE 扩展: 0x%04x (长度=%d)\n",
+                extension_id, extension_length);
+      pos += extension_length;
+      continue;
+    }
+
+    // 检查是否为 SNI 扩展 (Server Name Indication)
+    if (extension_id == 0x0000) {
       vkprintf (1, "✓ 找到 SNI 扩展！开始解析...\n");
 
-      // 找到 SNI 扩展
-      CHECK_LENGTH(5);
-      int inner_length = read_length (request, &pos);
-      vkprintf (1, "  inner_length: %d (期望: %d)\n", inner_length, extension_length - 2);
-      if (inner_length != extension_length - 2) {
-        vkprintf (1, "❌ SNI inner_length 验证失败\n");
-        return NULL;
-      }
+      // 解析 SNI 扩展
+      CHECK_LENGTH(2);
+      int sni_list_length = read_length (request, &pos);
+      vkprintf (2, "  SNI 列表长度: %d\n", sni_list_length);
 
+      CHECK_LENGTH(sni_list_length);
+      int sni_end = pos + sni_list_length;
+
+      // 读取第一个 SNI 条目
+      CHECK_LENGTH(3);
       int name_type = request[pos++];
-      vkprintf (1, "  name_type: 0x%02x (期望: 0x00)\n", name_type);
-      if (name_type != 0) {
-        vkprintf (1, "❌ SNI name_type 验证失败\n");
-        return NULL;
-      }
-
       int domain_length = read_length (request, &pos);
-      vkprintf (1, "  domain_length: %d (期望: %d)\n", domain_length, extension_length - 5);
-      if (domain_length != extension_length - 5) {
-        vkprintf (1, "❌ SNI domain_length 验证失败\n");
+
+      vkprintf (2, "  域名类型: %d, 域名长度: %d\n", name_type, domain_length);
+
+      if (name_type != 0) {
+        vkprintf (1, "❌ SNI 类型不是 host_name (type=%d)\n", name_type);
         return NULL;
       }
 
+      if (domain_length <= 0 || domain_length > 255) {
+        vkprintf (1, "❌ SNI 域名长度异常：%d\n", domain_length);
+        return NULL;
+      }
+
+      CHECK_LENGTH(domain_length);
+
+      // 提取域名
+      if (pos + domain_length > request_len) {
+        vkprintf (1, "❌ SNI 域名数据超出范围\n");
+        return NULL;
+      }
+
+      // 检查域名中是否包含 null 字符
       int i;
       for (i = 0; i < domain_length; i++) {
         if (request[pos + i] == 0) {
@@ -864,21 +887,24 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
         }
       }
 
-      vkprintf (1, "  域名: %.*s\n", domain_length, request + pos);
+      vkprintf (2, "  域名: %.*s\n", domain_length, request + pos);
 
       const struct domain_info *info = get_domain_info ((const char *)(request + pos), domain_length);
       if (info == NULL) {
         vkprintf (1, "❌ 收到未知域名的请求: %.*s\n", domain_length, request + pos);
       } else {
-        vkprintf (1, "✓ 成功解析 SNI: %s\n", info->domain);
+        vkprintf (1, "✓ 成功解析 SNI 域名: %s\n", info->domain);
       }
       return info;
     }
 
+    // 跳过其他扩展
+    vkprintf (2, "  → 跳过扩展 0x%04x (长度=%d)\n",
+              extension_id, extension_length);
     pos += extension_length;
   }
 
-  vkprintf (1, "❌ 遍历完所有 %d 个扩展，未找到 SNI (extension_id=0)\n", extension_count);
+  vkprintf (1, "❌ 遍历 %d 个扩展后未找到 SNI 扩展\n", extension_count);
   return NULL;
 #undef CHECK_LENGTH
 }
