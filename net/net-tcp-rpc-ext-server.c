@@ -201,7 +201,13 @@ static int get_domain_server_hello_encrypted_size (const struct domain_info *inf
   }
 }
 
-#define TLS_REQUEST_LENGTH 517
+// TLS ClientHello 长度常量
+// 旧版客户端使用固定 517 字节
+// 新版客户端（2025-11-03 后）使用动态长度 513-2048 字节，包含 ML-KEM 量子安全参数
+#define TLS_REQUEST_LENGTH_LEGACY 517
+#define TLS_REQUEST_LENGTH_MIN 513
+#define TLS_REQUEST_LENGTH_MAX 2048
+#define TLS_REQUEST_LENGTH TLS_REQUEST_LENGTH_LEGACY  // 服务端生成请求时仍使用旧格式（兼容性）
 
 static BIGNUM *get_y2 (BIGNUM *x, const BIGNUM *mod, BN_CTX *big_num_context) {
   // returns y^2 = x^3 + 486662 * x^2 + x
@@ -1117,7 +1123,15 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
           return min_len - len;
         }
 
-        int read_len = len <= 4096 ? len : 4096;
+        // 支持新版客户端的动态长度 ClientHello (513-2048 字节)
+        // 新版客户端（2025-11-03 后）包含 ML-KEM 量子安全参数，长度约 1900+ 字节
+        if (len < TLS_REQUEST_LENGTH_MIN || len > TLS_REQUEST_LENGTH_MAX) {
+          vkprintf (1, "ClientHello length %d out of range [%d, %d], proxying to upstream\n",
+                    len, TLS_REQUEST_LENGTH_MIN, TLS_REQUEST_LENGTH_MAX);
+          RETURN_TLS_ERROR(default_domain_info);
+        }
+
+        int read_len = len <= TLS_REQUEST_LENGTH_MAX ? len : TLS_REQUEST_LENGTH_MAX;
         unsigned char client_hello[read_len + 1]; // VLA
         assert (rwm_fetch_lookup (&c->in, client_hello, read_len) == read_len);
 
@@ -1126,7 +1140,8 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
           RETURN_TLS_ERROR(default_domain_info);
         }
 
-        vkprintf (1, "TLS type with domain %s from %s:%d\n", info->domain, show_remote_ip (C), c->remote_port);
+        vkprintf (1, "TLS type with domain %s from %s:%d (ClientHello: %d bytes)\n",
+                  info->domain, show_remote_ip (C), c->remote_port, len);
 
         if (c->our_port == 80) {
           vkprintf (1, "Receive TLS request on port %d, proxying to %s\n", c->our_port, info->domain);
@@ -1137,10 +1152,8 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
           vkprintf (1, "Too much data in ClientHello, receive %d instead of %d\n", len, min_len);
           RETURN_TLS_ERROR(info);
         }
-        if (len != read_len) {
-          vkprintf (1, "Too big ClientHello: receive %d bytes\n", len);
-          RETURN_TLS_ERROR(info);
-        }
+        // 移除 "len != read_len" 的严格检查，允许动态长度 ClientHello
+        // 旧版本：if (len != read_len) { ... RETURN_TLS_ERROR(info); }
 
         unsigned char client_random[32];
         memcpy (client_random, client_hello + 11, 32);
