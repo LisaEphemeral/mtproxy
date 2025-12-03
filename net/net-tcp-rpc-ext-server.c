@@ -747,7 +747,11 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
     return NULL;              \
   }
 
-  int pos = 11 + 32 + 1 + 32;
+  int pos = 11 + 32;
+  CHECK_LENGTH(1);
+  int session_id_length = request[pos++];
+  CHECK_LENGTH(session_id_length);
+  pos += session_id_length;
   CHECK_LENGTH(2);
   int cipher_suites_length = read_length (request, &pos);
   CHECK_LENGTH(cipher_suites_length + 4);

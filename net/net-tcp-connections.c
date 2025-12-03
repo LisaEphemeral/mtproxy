@@ -243,7 +243,7 @@ int cpu_tcp_aes_crypto_ctr128_encrypt_output (connection_job_t C) /* {{{ */ {
     int len = c->out.total_bytes;
     if (c->flags & C_IS_TLS) {
       assert (c->left_tls_packet_length >= 0);
-      const int MAX_PACKET_LENGTH = 16384;
+      const int MAX_PACKET_LENGTH = 1425;
       if (MAX_PACKET_LENGTH < len) {
         len = MAX_PACKET_LENGTH;
       }
