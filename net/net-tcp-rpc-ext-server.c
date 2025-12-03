@@ -1247,9 +1247,13 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
 
         const struct domain_info *info = get_sni_domain_info (client_hello, read_len);
         if (info == NULL) {
-          vkprintf (1, "❌ 无法解析 SNI 域名，转发到上游\n");
-          dump_hex ("无法解析的 ClientHello 数据", client_hello, 256, len);
-          RETURN_TLS_ERROR(default_domain_info);
+          vkprintf (1, "⚠️  无法解析 SNI 扩展，使用默认域名: %s\n",
+                    default_domain_info ? default_domain_info->domain : "(未配置)");
+          info = default_domain_info;
+          if (info == NULL) {
+            vkprintf (1, "❌ 未配置默认域名，无法处理请求\n");
+            RETURN_TLS_ERROR(NULL);
+          }
         }
 
         vkprintf (1, "✓ 检测到 TLS 域名: %s (ClientHello: %d 字节)\n",
