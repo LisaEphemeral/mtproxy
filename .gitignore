@@ -1,2 +1,7 @@
 objs
 dep
+
+CLAUDE.md
+GEMINI.md
+MTProxyService.code-workspace
+.claude
