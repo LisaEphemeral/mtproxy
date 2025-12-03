@@ -813,6 +813,13 @@ static const struct domain_info *get_sni_domain_info (const unsigned char *reque
   int extensions_end = pos + extensions_length;
   vkprintf (1, "extensions 区域: pos=%d, end=%d, 共 %d 字节\n", pos, extensions_end, extensions_length);
 
+  // 新版客户端在 extensions 区域开头添加了 GREASE(2) + 0x00 0x00 前缀
+  // 需要跳过这 4 字节才能到达真正的扩展列表
+  CHECK_LENGTH(4);
+  int grease_prefix = read_length (request, &pos);
+  int fixed_zeros = read_length (request, &pos);
+  vkprintf (1, "跳过前缀: GREASE=0x%04x, zeros=0x%04x, pos=%d\n", grease_prefix, fixed_zeros, pos);
+
   // 循环查找 SNI 扩展 (extension_id == 0)
   int extension_count = 0;
   while (pos + 4 <= extensions_end) {
